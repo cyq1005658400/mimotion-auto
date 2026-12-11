@@ -1,8 +1,6 @@
 name: 刷步数
 
 on:
-  schedule:
-    - cron: '33 10,12,14 * * *'
   workflow_dispatch:
     inputs:
       fixed_step:
@@ -36,8 +34,8 @@ jobs:
         env:
             CONFIG: ${{ secrets.CONFIG }}
             AES_KEY: ${{ secrets.AES_KEY }}
-            MIN_STEP: "13000"
-            MAX_STEP: "14700"
+            MIN_STEP: "7500"
+            MAX_STEP: "8500"
             FIXED_STEP: ${{ inputs.fixed_step }}
         run: |
           pip3 install -r requirements.txt
