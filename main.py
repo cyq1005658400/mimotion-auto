@@ -27,7 +27,64 @@ def get_int_value_default(_config: dict, _key, default):
     return int(_config.get(_key))
 
 
-# 获取当前时间对应的最大和最小步数
+# 手动固定的步数（仅当显式设置 FIXED_STEP 时生效，默认为 None 走每日计划）
+fixed_step_override = None
+
+# 每日步数计划：每天的目标围绕 8000 上下浮动，同一天内随执行时间累计递增
+# 进度锚点：(一天内的小时数, 当日目标完成比例)。最后一个锚点对应当天最后一次定时执行(20:33 北京时间)
+STEP_PROGRESS_ANCHORS = (
+    (0.0, 0.004),
+    (5.0, 0.010),
+    (7.0, 0.100),
+    (9.0, 0.280),
+    (12.0, 0.520),
+    (15.0, 0.720),
+    (18.0, 0.880),
+    (20.55, 1.000),
+)
+
+
+def get_day_progress(hour=None, minute=None):
+    """返回当天此刻应该完成的步数比例。同一天内时间越晚比例越高，单调不减。"""
+    if hour is None:
+        hour = time_bj.hour
+    if minute is None:
+        minute = time_bj.minute
+    t = hour + minute / 60.0
+    anchors = STEP_PROGRESS_ANCHORS
+    if t >= anchors[-1][0]:
+        return 1.0
+    if t <= anchors[0][0]:
+        return anchors[0][1]
+    prev_h, prev_p = anchors[0]
+    for h, p in anchors[1:]:
+        if t <= h:
+            span = h - prev_h
+            if span <= 0:
+                return p
+            return prev_p + (p - prev_p) * ((t - prev_h) / span)
+        prev_h, prev_p = h, p
+    return 1.0
+
+
+def get_daily_target(user, day=None):
+    """每天(按账号)得出一个围绕 8000、上下浮动的全天目标步数。
+    同一天同一账号结果固定，所以多次定时执行只会在当日累计上递增。"""
+    if day is None:
+        day = time_bj.date()
+    seed = f"{day.isoformat()}|{user}|step-plan"
+    rng = random.Random(seed)
+    # 周末略微多一点，工作日少一点
+    weekend_bonus = rng.uniform(100, 280) if day.weekday() >= 5 else 0.0
+    # 目标波动：约 ±800 的截断正态，绝大多数落在 7600~8400
+    noise = max(-800.0, min(800.0, rng.gauss(0, 400)))
+    target = int(round(8000.0 + weekend_bonus + noise))
+    # 避免刚好落在 8000 整数上
+    if target == 8000:
+        target += rng.choice((-1, 1)) * rng.randint(37, 129)
+    return max(7100, min(9100, target))
+
+
 def get_min_max_by_time(hour=None, minute=None):
     if hour is None:
         hour = time_bj.hour
@@ -181,15 +238,19 @@ class MiMotionRunner:
         return app_token
 
     # 主函数
-    def login_and_post_step(self, min_step, max_step):
+    def login_and_post_step(self, min_step=None, max_step=None, step=None, note=None):
         if self.invalid:
             return "账号或密码配置有误", False
         app_token = self.login()
         if app_token is None:
             return "登陆失败！", False
 
-        step = str(random.randint(min_step, max_step))
-        self.log_str += f"已设置为随机步数范围({min_step}~{max_step}) 随机值:{step}\n"
+        if step is None:
+            step = random.randint(min_step, max_step)
+            self.log_str += f"已设置为随机步数范围({min_step}~{max_step}) 随机值:{step}\n"
+        else:
+            self.log_str += f"{note + ' → ' if note else ''}本次上报步数:{int(step)}\n"
+        step = str(int(step))
         
         user_token_info = user_tokens.get(self.user, {})
         bound_device_id = user_token_info.get("bound_device_id")
@@ -211,7 +272,14 @@ def run_single_account(total, idx, user_mi, passwd_mi):
     log_str = f"[{format_now()}]\n{idx_info}账号：{desensitize_user_name(user_mi)}\n"
     try:
         runner = MiMotionRunner(user_mi, passwd_mi)
-        exec_msg, success = runner.login_and_post_step(min_step, max_step)
+        if fixed_step_override is not None:
+            step, note = fixed_step_override, "FIXED_STEP 固定值"
+        else:
+            target = get_daily_target(user_mi)
+            progress = get_day_progress()
+            step = max(1, int(round(target * progress)))
+            note = f"今日目标{target} 当前进度{progress:.0%}"
+        exec_msg, success = runner.login_and_post_step(step=step, note=note)
         log_str += runner.log_str
         log_str += f'{exec_msg}\n'
         exec_result = {"user": user_mi, "success": success,
@@ -353,10 +421,10 @@ if __name__ == "__main__":
         print("未正确配置账号密码，无法执行")
         exit(1)
     min_step, max_step = get_min_max_by_time()
-    # 固定步数（临时验证用）：设置环境变量 FIXED_STEP 后忽略时间系数，直接使用该值
+    # 固定步数（临时验证用，仅手动指定时生效）；默认走每日目标计划
     fixed_step = os.environ.get('FIXED_STEP')
     if fixed_step:
-        min_step = max_step = int(fixed_step)
+        fixed_step_override = int(fixed_step)
     use_concurrent = config.get('USE_CONCURRENT')
     if use_concurrent is not None and use_concurrent == 'True':
         use_concurrent = True
